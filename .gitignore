@@ -1,0 +1,23 @@
+# Environment / secrets
+.env
+.env.*
+*.key
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+
+# macOS
+.DS_Store
+
+# Logs / screenshots
+*.png
+*.jpg
+*.log
