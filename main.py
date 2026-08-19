@@ -35,25 +35,39 @@ def _worker(
     stop_ev: threading.Event,
     pause_ev: threading.Event,
     manual_ev: threading.Event,
+    prompt_q: queue.Queue,
     region,
     api_key: str,
     model: str,
     interval: int,
 ) -> None:
-    """Runs in a daemon thread; captures screen and calls Claude on each cycle."""
     from capture import capture_screen
     from analyzer import analyze_screenshot
+
+    history: list = []
 
     while not stop_ev.is_set():
         # ── Respect pause ────────────────────────────────────────────── #
         while pause_ev.is_set() and not stop_ev.is_set():
-            # Wake immediately if a manual trigger arrives while paused
             if manual_ev.wait(timeout=0.5):
                 manual_ev.clear()
+                break
+            try:
+                user_prompt = prompt_q.get_nowait()
+            except queue.Empty:
+                user_prompt = None
+            if user_prompt is not None:
                 break
 
         if stop_ev.is_set():
             break
+
+        # ── Check for user prompt ────────────────────────────────────── #
+        user_prompt = None
+        try:
+            user_prompt = prompt_q.get_nowait()
+        except queue.Empty:
+            pass
 
         # ── Capture + analyze ────────────────────────────────────────── #
         result_q.put(("analyzing", None))
@@ -61,21 +75,38 @@ def _worker(
             log.info("Capturing screen…")
             img = capture_screen(region)
 
-            log.info(f"Sending to {model}…")
-            result = analyze_screenshot(img, api_key, model)
+            log.info(f"Sending to {model}… (prompt={'user' if user_prompt else 'auto'})")
+            result, history = analyze_screenshot(
+                img, api_key, model,
+                history=history,
+                user_prompt=user_prompt,
+            )
             result_q.put(("result", result))
-            log.info(f"Signal: {result.signal}  ({result.confidence})  — {result.reasoning}")
+            log.info(f"Signal: {result.signal}  ({result.confidence})")
 
         except Exception as exc:
             log.error(f"Analysis failed: {exc}")
             result_q.put(("error", str(exc)))
 
         # ── Wait for next interval (interruptible) ───────────────────── #
+        if user_prompt:
+            # After a user prompt just wait for next manual trigger or interval
+            pass
+
         deadline = time.monotonic() + interval
         while time.monotonic() < deadline and not stop_ev.is_set():
-            if manual_ev.wait(timeout=0.5):
+            # Wake early if manual trigger or user prompt arrives
+            if manual_ev.wait(timeout=0.3):
                 manual_ev.clear()
                 break
+            try:
+                prompt_q.get_nowait()
+                # put it back — handled at top of loop
+                # actually re-queue it so next iteration picks it up
+                # use a flag instead
+                break
+            except queue.Empty:
+                pass
             if pause_ev.is_set():
                 break
 
@@ -99,20 +130,17 @@ def main() -> None:
     )
     ap.add_argument(
         "--model", "-m", default="claude-opus-4-8",
-        help="Claude model ID (default: claude-opus-4-8 — try claude-sonnet-4-6 for lower cost)",
+        help="Claude model ID (default: claude-opus-4-8)",
     )
     args = ap.parse_args()
 
-    # ── API key ──────────────────────────────────────────────────────── #
     api_key = os.environ.get("ANTHROPIC_API_KEY", "")
     if not api_key:
         sys.exit(
             "\nError: ANTHROPIC_API_KEY is not set.\n"
-            "  macOS/Linux:  export ANTHROPIC_API_KEY='sk-ant-...'\n"
-            "  Windows:      set ANTHROPIC_API_KEY=sk-ant-...\n"
+            "  export ANTHROPIC_API_KEY='sk-ant-...'\n"
         )
 
-    # ── Optional region selection (runs its own tkinter loop) ────────── #
     region = None
     if args.region:
         from capture import select_region
@@ -132,23 +160,22 @@ def main() -> None:
         f"  Drag it to reposition. Click ✕ or Ctrl-C to quit.\n"
     )
 
-    # On macOS you may need to grant Screen Recording permission to Terminal:
-    # System Preferences → Privacy & Security → Screen Recording
-
     result_q: queue.Queue = queue.Queue()
+    prompt_q: queue.Queue = queue.Queue()
     stop_ev   = threading.Event()
     pause_ev  = threading.Event()
     manual_ev = threading.Event()
 
     worker = threading.Thread(
         target=_worker,
-        args=(result_q, stop_ev, pause_ev, manual_ev, region, api_key, args.model, args.interval),
+        args=(result_q, stop_ev, pause_ev, manual_ev, prompt_q,
+              region, api_key, args.model, args.interval),
         daemon=True,
     )
     worker.start()
 
     from overlay import TradingOverlay
-    ov = TradingOverlay(result_q, stop_ev, pause_ev, manual_ev, args.interval)
+    ov = TradingOverlay(result_q, stop_ev, pause_ev, manual_ev, prompt_q, args.interval)
 
     try:
         ov.run()

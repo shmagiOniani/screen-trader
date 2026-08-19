@@ -3,28 +3,27 @@
 import queue
 import threading
 import tkinter as tk
-from typing import Optional
 from analyzer import AnalysisResult
 
 
-# Dark-terminal color palette per signal
 _COLORS = {
     "BUY":    {"accent": "#00e676", "dim": "#1b5e20", "glow": "#0d2b10"},
     "SELL":   {"accent": "#ff1744", "dim": "#7f0000", "glow": "#2b0a0a"},
     "HOLD":   {"accent": "#ffd600", "dim": "#827717", "glow": "#201c00"},
+    "CHAT":   {"accent": "#7c9cff", "dim": "#1a237e", "glow": "#0a0c1a"},
     "UNCLEAR":{"accent": "#5c7cfa", "dim": "#1a237e", "glow": "#0a0c1a"},
 }
 _DEFAULT = {"accent": "#5c7cfa", "dim": "#1a237e", "glow": "#0a0c1a"}
 
-_BG = "#0d0d12"
+_BG       = "#0d0d12"
 _TITLE_BG = "#13131a"
 _STATUS_BG = "#0a0a10"
-_MUTED = "#3a3a4a"
-_TEXT = "#c8d0e0"
+_INPUT_BG = "#12121c"
+_MUTED    = "#3a3a4a"
+_TEXT     = "#c8d0e0"
 
 
 class TradingOverlay:
-    """Compact floating window that shows buy/sell/hold signals from the analyzer."""
 
     def __init__(
         self,
@@ -32,12 +31,14 @@ class TradingOverlay:
         stop_event: threading.Event,
         pause_event: threading.Event,
         manual_event: threading.Event,
+        prompt_queue: queue.Queue,
         interval: int,
     ) -> None:
-        self._q = result_queue
-        self._stop = stop_event
-        self._pause = pause_event
-        self._manual = manual_event
+        self._q       = result_queue
+        self._stop    = stop_event
+        self._pause   = pause_event
+        self._manual  = manual_event
+        self._prompt_q = prompt_queue
         self._interval = interval
         self._analyzing = False
 
@@ -55,18 +56,20 @@ class TradingOverlay:
         self.root.attributes("-topmost", True)
         self.root.attributes("-alpha", 0.93)
 
+        # overrideredirect blocks keyboard input on XWayland; splash type
+        # gives the same borderless look while keeping WM focus management.
         try:
-            self.root.overrideredirect(True)
-        except Exception:
-            pass
+            self.root.wm_attributes("-type", "splash")
+        except tk.TclError:
+            try:
+                self.root.overrideredirect(True)
+            except Exception:
+                pass
 
         sw = self.root.winfo_screenwidth()
-        self.root.geometry(f"360x230+{sw - 378}+18")
+        self.root.geometry(f"360x340+{sw - 378}+18")
 
-        # Dragging
         self._dx = self._dy = 0
-        self.root.bind("<ButtonPress-1>", self._drag_start)
-        self.root.bind("<B1-Motion>", self._drag_move)
 
     def _build_widgets(self) -> None:
         root = self.root
@@ -76,11 +79,16 @@ class TradingOverlay:
         title_bar.pack(fill=tk.X)
         title_bar.pack_propagate(False)
 
-        tk.Label(
+        title_lbl = tk.Label(
             title_bar, text="  ⚡ Trading Assistant",
             bg=_TITLE_BG, fg="#556688",
             font=("Helvetica", 8, "bold"), anchor="w",
-        ).pack(side=tk.LEFT, fill=tk.Y)
+        )
+        title_lbl.pack(side=tk.LEFT, fill=tk.Y)
+        title_lbl.bind("<ButtonPress-1>", self._drag_start)
+        title_lbl.bind("<B1-Motion>", self._drag_move)
+        title_bar.bind("<ButtonPress-1>", self._drag_start)
+        title_bar.bind("<B1-Motion>", self._drag_move)
 
         close = tk.Label(
             title_bar, text=" ✕ ", bg=_TITLE_BG, fg="#553333",
@@ -94,6 +102,8 @@ class TradingOverlay:
         # ── Signal row ───────────────────────────────────────────────── #
         sig_row = tk.Frame(root, bg=_BG)
         sig_row.pack(fill=tk.X, padx=12, pady=(10, 2))
+        sig_row.bind("<ButtonPress-1>", self._drag_start)
+        sig_row.bind("<B1-Motion>", self._drag_move)
 
         self._signal_lbl = tk.Label(
             sig_row, text="—", bg=_BG, fg=_MUTED,
@@ -119,7 +129,7 @@ class TradingOverlay:
         # ── Divider ──────────────────────────────────────────────────── #
         tk.Frame(root, bg="#1e1e2e", height=1).pack(fill=tk.X, padx=8)
 
-        # ── Reasoning / indicators ───────────────────────────────────── #
+        # ── Reasoning / response area ─────────────────────────────────── #
         reason_frame = tk.Frame(root, bg=_BG)
         reason_frame.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
 
@@ -129,6 +139,37 @@ class TradingOverlay:
             justify=tk.LEFT, anchor="nw",
         )
         self._reason_lbl.pack(fill=tk.BOTH, expand=True)
+
+        # ── Divider ──────────────────────────────────────────────────── #
+        tk.Frame(root, bg="#1e1e2e", height=1).pack(fill=tk.X, padx=8)
+
+        # ── Chat input ───────────────────────────────────────────────── #
+        input_frame = tk.Frame(root, bg=_INPUT_BG, pady=6)
+        input_frame.pack(fill=tk.X, padx=0)
+
+        self._entry = tk.Entry(
+            input_frame,
+            bg="#1a1a28", fg=_TEXT, insertbackground=_TEXT,
+            relief=tk.FLAT, font=("Helvetica", 9),
+            highlightthickness=1, highlightcolor="#2a3a5a",
+            highlightbackground="#1e1e30",
+        )
+        self._entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(8, 4))
+        self._entry.insert(0, "შეკითხვა…")
+        self._entry.configure(fg="#3a3a5a")
+        self._entry.bind("<FocusIn>",    self._entry_focus_in)
+        self._entry.bind("<FocusOut>",   self._entry_focus_out)
+        self._entry.bind("<Return>",     lambda _: self._send_prompt())
+        self._entry.bind("<Button-1>",   lambda _: self._focus_entry())
+
+        send_btn = tk.Label(
+            input_frame, text="გაგზავნა", bg="#1e3a5a", fg="#6699cc",
+            font=("Helvetica", 8, "bold"), cursor="hand2", padx=8, pady=4,
+        )
+        send_btn.pack(side=tk.RIGHT, padx=(0, 8))
+        send_btn.bind("<Button-1>", lambda _: self._send_prompt())
+        send_btn.bind("<Enter>",    lambda _: send_btn.configure(fg="#aaccff"))
+        send_btn.bind("<Leave>",    lambda _: send_btn.configure(fg="#6699cc"))
 
         # ── Status bar ───────────────────────────────────────────────── #
         status_bar = tk.Frame(root, bg=_STATUS_BG, height=24)
@@ -157,6 +198,35 @@ class TradingOverlay:
         btn.bind("<Enter>", lambda _: btn.configure(fg="#6699cc"))
         btn.bind("<Leave>", lambda _: btn.configure(fg="#2a4060"))
         return btn
+
+    # ------------------------------------------------------------------ #
+    # Input field helpers
+    # ------------------------------------------------------------------ #
+
+    def _focus_entry(self) -> None:
+        self.root.focus_force()
+        self._entry.focus_set()
+
+    def _entry_focus_in(self, _) -> None:
+        if self._entry.get() == "შეკითხვა…":
+            self._entry.delete(0, tk.END)
+            self._entry.configure(fg=_TEXT)
+
+    def _entry_focus_out(self, _) -> None:
+        if not self._entry.get().strip():
+            self._entry.insert(0, "შეკითხვა…")
+            self._entry.configure(fg="#3a3a5a")
+
+    def _send_prompt(self) -> None:
+        text = self._entry.get().strip()
+        if not text or text == "შეკითხვა…":
+            return
+        self._entry.delete(0, tk.END)
+        self._entry.insert(0, "შეკითხვა…")
+        self._entry.configure(fg="#3a3a5a")
+        self._prompt_q.put(text)
+        self._status_lbl.configure(text="⟳ Analyzing…")
+        self._analyzing = True
 
     # ------------------------------------------------------------------ #
     # Drag support
@@ -199,16 +269,21 @@ class TradingOverlay:
 
     def _show_result(self, result: AnalysisResult) -> None:
         c = _COLORS.get(result.signal, _DEFAULT)
-        self._signal_lbl.configure(text=result.signal, fg=c["accent"])
-        self._conf_lbl.configure(
-            text=f"Confidence: {result.confidence}", fg=c["accent"]
-        )
-        self._time_lbl.configure(text=f"Updated {result.timestamp}", fg=_MUTED)
 
-        body = result.reasoning
-        if result.key_indicators and result.key_indicators not in ("", "UNKNOWN"):
-            body = f"📊 {result.key_indicators}\n\n{result.reasoning}"
-        self._reason_lbl.configure(text=body, fg=_TEXT)
+        if result.is_chat:
+            self._signal_lbl.configure(text="💬", fg=c["accent"])
+            self._conf_lbl.configure(text="Chat", fg=c["accent"])
+            self._time_lbl.configure(text=f"Updated {result.timestamp}", fg=_MUTED)
+            self._reason_lbl.configure(text=result.reasoning, fg=_TEXT)
+        else:
+            self._signal_lbl.configure(text=result.signal, fg=c["accent"])
+            self._conf_lbl.configure(text=f"Confidence: {result.confidence}", fg=c["accent"])
+            self._time_lbl.configure(text=f"Updated {result.timestamp}", fg=_MUTED)
+
+            body = result.reasoning
+            if result.exit_condition and result.exit_condition not in ("", "UNKNOWN"):
+                body = f"{result.reasoning}\n\n🚪 {result.exit_condition}"
+            self._reason_lbl.configure(text=body, fg=_TEXT)
 
         self._status_lbl.configure(
             text=f"⟳ every {self._interval}s"
@@ -222,7 +297,7 @@ class TradingOverlay:
         self._analyzing = False
 
     # ------------------------------------------------------------------ #
-    # Queue poll (runs on main/GUI thread via after())
+    # Queue poll
     # ------------------------------------------------------------------ #
 
     def _poll(self) -> None:
